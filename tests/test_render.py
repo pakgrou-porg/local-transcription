@@ -400,3 +400,50 @@ class TestObjectEntries:
     def test_non_dict_action_item_does_not_crash(self):
         html = self._render(action_items=["Just a string"])
         assert "<li>Just a string</li>" in html
+
+
+class TestParticipantsSection:
+    def _summary(self, **overrides):
+        summary = {
+            "meeting_subject": "Planning",
+            "speakers": ["Dana", "Sam"],
+            "participants": [
+                {"speaker": "Dana", "word_share_pct": 66.7, "contributions": ["Proposed <budget>"]},
+                {"speaker": "Sam", "word_share_pct": 0.4, "contributions": []},
+            ],
+            "action_items": [],
+            "discussion_topics": [],
+            "resourcing": [],
+        }
+        summary.update(overrides)
+        return summary
+
+    def test_participants_replace_speakers_section(self):
+        html = render_summary_to_html(self._summary())
+        assert "<h3>Participants</h3>" in html
+        assert "<h3>Speakers</h3>" not in html
+
+    def test_participant_share_and_contributions_rendered(self):
+        html = render_summary_to_html(self._summary())
+        assert "<strong>Dana</strong>" in html
+        assert "(67% of words spoken)" in html
+        assert "(&lt;1% of words spoken)" in html
+        assert "<li>Proposed &lt;budget&gt;</li>" in html
+
+    def test_participant_without_share(self):
+        html = render_summary_to_html(
+            self._summary(participants=[{"speaker": "Ann", "contributions": "Led the call"}])
+        )
+        assert "of words spoken" not in html
+        assert "<li>Led the call</li>" in html
+
+    def test_falls_back_to_speakers_without_participants(self):
+        html = render_summary_to_html(self._summary(participants=[]))
+        assert "<h3>Speakers</h3>" in html
+        assert "<h3>Participants</h3>" not in html
+
+    def test_participants_section_precedes_action_items(self):
+        html = render_summary_to_html(
+            self._summary(action_items=[{"assigned_to": "Dana", "action": "Send it"}])
+        )
+        assert html.index("<h3>Participants</h3>") < html.index("<h3>Action Items</h3>")

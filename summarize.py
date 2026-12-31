@@ -69,6 +69,9 @@ SPEAKER_RULES = (
 SCHEMA_PROMPT = (
     "Return JSON with the exact keys:\n"
     "meeting_subject (string), speakers (array of strings), "
+    "participants (array of objects, one per person who spoke, each with 'speaker' (their name, or their "
+    "speaker_N label when the name is unknown) and 'contributions' (array of 2-6 specific strings covering "
+    "the points they made, positions they took, questions they raised and commitments they gave)), "
     "action_items (array of objects with 'assigned_to' and 'action' fields; each action must be specific "
     "enough to act on without reading the transcript), "
     "discussion_topics (array of objects, one per distinct subject discussed, so cover every subject "
@@ -83,6 +86,7 @@ SCHEMA_PROMPT = (
 
 SUMMARY_LIST_KEYS = ["speakers", "discussion_topics", "resourcing"]
 SPEAKER_LABEL_RE = re.compile(r"^\[[^\]]*\]\s*(\S+):", re.MULTILINE)
+TRANSCRIPT_TURN_RE = re.compile(r"^\[[^\]]*\]\s*(\S+):[ \t]*(.*)$", re.MULTILINE)
 
 
 def parse_json_object(message):
@@ -155,6 +159,80 @@ def extract_speaker_labels(transcript):
     return set(SPEAKER_LABEL_RE.findall(transcript))
 
 
+def word_counts_by_label(transcript):
+    """Count words spoken per speaker label in a rendered transcript."""
+    counts = {}
+    for label, text in TRANSCRIPT_TURN_RE.findall(transcript):
+        counts[label] = counts.get(label, 0) + len(text.split())
+    return counts
+
+
+def _normalize_participants(participants):
+    """Coerce model participant entries to [{'speaker': str, 'contributions': [str]}]."""
+    normalized = []
+    if not isinstance(participants, list):
+        return normalized
+    for entry in participants:
+        if not isinstance(entry, dict):
+            continue
+        speaker = entry.get("speaker") or entry.get("name")
+        if not isinstance(speaker, str) or not speaker.strip():
+            continue
+        contributions = entry.get("contributions") or []
+        if isinstance(contributions, str):
+            contributions = [contributions]
+        if not isinstance(contributions, list):
+            contributions = []
+        normalized.append(
+            {
+                "speaker": speaker.strip(),
+                "contributions": [c.strip() for c in contributions if isinstance(c, str) and c.strip()],
+            }
+        )
+    return normalized
+
+
+def build_participants(participants, transcript, names):
+    """
+    Build the per-speaker section from the model's participants and the transcript.
+
+    For diarized transcripts, one entry per person who actually spoke (labels
+    mapped to the same name are combined), ordered by words spoken, each with
+    word_share_pct computed from the transcript, and the model's contributions
+    for that person (matched case-insensitively). Entries for people who never
+    spoke are dropped. For unlabelled transcripts the model's entries are kept
+    without a word share.
+    """
+    model_entries = _normalize_participants(participants)
+    counts = word_counts_by_label(transcript)
+
+    if not counts:
+        return model_entries
+
+    person_words = {}
+    for label, count in counts.items():
+        person = names.get(label) or label
+        person_words[person] = person_words.get(person, 0) + count
+    total = sum(person_words.values()) or 1
+
+    contributions = {}
+    for entry in model_entries:
+        contributions.setdefault(entry["speaker"].lower(), []).extend(entry["contributions"])
+
+    result = []
+    for person, count in sorted(person_words.items(), key=lambda item: -item[1]):
+        result.append(
+            {
+                "speaker": person,
+                "word_share_pct": round(100 * count / total, 1),
+                "contributions": _dedupe(contributions.pop(person.lower(), [])),
+            }
+        )
+    if contributions:
+        logger.info(f"Dropped participant entries for non-speakers: {sorted(contributions)}")
+    return result
+
+
 def _dedupe(items):
     seen = set()
     result = []
@@ -184,6 +262,10 @@ def merge_summaries(partials):
     }
     for key in SUMMARY_LIST_KEYS:
         merged[key] = _dedupe(item for p in partials for item in (p.get(key) or []))
+    # Entries for the same person are combined later by build_participants.
+    merged["participants"] = [
+        entry for p in partials for entry in (p.get("participants") or [])
+    ]
     for p in partials:
         speaker_map = p.get("speaker_map")
         if isinstance(speaker_map, dict):
@@ -219,6 +301,8 @@ def apply_speaker_map(summary, transcript):
     - Rebuilds the speakers list from the labels that spoke (names where known,
       de-duplicated since several labels may be one person), which excludes
       people who were only mentioned.
+    - Builds the participants section (see build_participants): one entry
+      per person who spoke with their word share and contributions.
     - Leaves legacy transcripts without speaker labels untouched apart from
       removing any speaker_map the model invented.
     """
@@ -252,6 +336,12 @@ def apply_speaker_map(summary, transcript):
         summary["speaker_map"] = speaker_map
     elif isinstance(summary.get("speakers"), list):
         summary["speakers"] = _dedupe(summary["speakers"])
+
+    participants = build_participants(summary.get("participants"), transcript, names)
+    if participants:
+        summary["participants"] = participants
+    else:
+        summary.pop("participants", None)
     return summary
 
 
@@ -420,7 +510,8 @@ class SummarizerClient:
             "Below are JSON summaries of consecutive parts of ONE meeting. Merge them into a single "
             "final summary: combine duplicate topics and action items, keep every specific action item, "
             "decision and owner, choose one meeting_subject for the whole meeting, and merge the "
-            "speaker_map entries (prefer a real name over null; keep labels that never got a name as null). "
+            "speaker_map entries (prefer a real name over null; keep labels that never got a name as null), "
+            "and merge participants entries for the same person, combining their contributions. "
             f"{SCHEMA_PROMPT}\n\nPartial summaries:\n{json.dumps(partials, indent=1)}"
         )
 
@@ -635,9 +726,10 @@ class SummarizerClient:
             timeout (int): Request timeout in seconds, per request (default: 120)
 
         Returns:
-            dict: Parsed summary with keys: meeting_subject, speakers, action_items,
-                  discussion_topics, resourcing, and speaker_map (when the
-                  transcript has speaker labels); or None if a request failed
+            dict: Parsed summary with keys: meeting_subject, speakers, participants,
+                  action_items, discussion_topics, resourcing, and speaker_map
+                  (when the transcript has speaker labels); or None if a request
+                  failed
         """
         self.last_error = None
         max_chars = get_max_input_chars()

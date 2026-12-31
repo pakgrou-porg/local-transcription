@@ -521,6 +521,79 @@ class TestSpeakerMap:
         assert "Priya" not in result["speakers"]
 
 
+class TestParticipants:
+    TRANSCRIPT = (
+        "[00:01] speaker_0: one two three four five six\n"
+        "[00:05] speaker_1: alpha beta\n"
+        "[00:07] speaker_2: gamma delta\n"
+        "[00:09] speaker_0: seven eight"
+    )
+
+    def test_word_counts_by_label(self):
+        assert summarize_module.word_counts_by_label(self.TRANSCRIPT) == {
+            "speaker_0": 8, "speaker_1": 2, "speaker_2": 2,
+        }
+
+    def test_participants_merge_labels_and_compute_share(self):
+        summary = {
+            "participants": [
+                {"speaker": "speaker_0", "contributions": ["Proposed the Q3 budget"]},
+                {"speaker": "speaker_1", "contributions": ["Asked about headcount"]},
+                {"speaker": "speaker_2", "contributions": ["Will send the forecast by Friday"]},
+                {"speaker": "Priya", "contributions": ["Was only mentioned"]},
+            ],
+            "speaker_map": {"speaker_0": "Dana", "speaker_1": "Sam", "speaker_2": "Sam"},
+        }
+        result = summarize_module.apply_speaker_map(summary, self.TRANSCRIPT)
+        assert result["participants"] == [
+            {"speaker": "Dana", "word_share_pct": 66.7, "contributions": ["Proposed the Q3 budget"]},
+            {
+                "speaker": "Sam",
+                "word_share_pct": 33.3,
+                "contributions": ["Asked about headcount", "Will send the forecast by Friday"],
+            },
+        ]
+
+    def test_speakers_missing_from_model_output_still_listed(self):
+        result = summarize_module.apply_speaker_map({"speaker_map": {}}, self.TRANSCRIPT)
+        assert [p["speaker"] for p in result["participants"]] == ["speaker_0", "speaker_1", "speaker_2"]
+        assert all(p["contributions"] == [] for p in result["participants"])
+
+    def test_name_match_is_case_insensitive_and_string_contributions_accepted(self):
+        summary = {
+            "participants": [{"speaker": "dana", "contributions": "Owns the rollout"}],
+            "speaker_map": {"speaker_0": "Dana"},
+        }
+        result = summarize_module.apply_speaker_map(summary, self.TRANSCRIPT)
+        assert result["participants"][0]["contributions"] == ["Owns the rollout"]
+
+    def test_malformed_entries_are_ignored(self):
+        summary = {"participants": ["Dana", {"contributions": ["x"]}, {"speaker": " "}]}
+        result = summarize_module.apply_speaker_map(summary, self.TRANSCRIPT)
+        assert len(result["participants"]) == 3
+
+    def test_legacy_transcript_keeps_model_participants_without_share(self):
+        summary = {"participants": [{"speaker": "Ann", "contributions": ["Led the call"]}]}
+        result = summarize_module.apply_speaker_map(summary, "plain text without labels")
+        assert result["participants"] == [{"speaker": "Ann", "contributions": ["Led the call"]}]
+
+    def test_legacy_transcript_without_participants_has_no_key(self):
+        result = summarize_module.apply_speaker_map({"speakers": ["Ann"]}, "plain text")
+        assert "participants" not in result
+
+    def test_schema_and_merge_prompts_request_participants(self):
+        assert "participants" in summarize_module.SCHEMA_PROMPT
+        assert "participants" in SummarizerClient._merge_prompt([{}])
+
+    def test_deterministic_merge_concatenates_participants(self):
+        merged = summarize_module.merge_summaries([
+            {"participants": [{"speaker": "speaker_0", "contributions": ["a"]}]},
+            {"participants": [{"speaker": "speaker_0", "contributions": ["b"]}]},
+        ])
+        result = summarize_module.apply_speaker_map(merged, self.TRANSCRIPT)
+        assert result["participants"][0]["contributions"] == ["a", "b"]
+
+
 class TestMergeSummaries:
     def test_merge_dedupes_and_merges_speaker_maps(self):
         merged = summarize_module.merge_summaries([

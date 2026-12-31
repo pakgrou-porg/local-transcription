@@ -16,14 +16,18 @@ def render_summary_to_html(summary_dict):
     
     SECTIONS (in order):
       <h2> meeting_subject
-      <h3> Speakers       → <ul><li> per speaker
+      <h3> Participants   → per person: name, share of words spoken, and a
+                            nested <ul> of their contributions (replaces
+                            Speakers when present)
+      <h3> Speakers       → <ul><li> per speaker (when no participants)
       <h3> Action Items   → <ul><li><strong>assigned_to</strong>: action</li>
       <h3> Discussion Topics → <ul><li> per topic
       <h3> Resourcing     → <ul><li> per item
     
     Args:
         summary_dict (dict): Summary with keys: meeting_subject, speakers,
-                            action_items, discussion_topics, resourcing
+                            participants, action_items, discussion_topics,
+                            resourcing
         
     Returns:
         str: Full HTML document as string
@@ -31,6 +35,10 @@ def render_summary_to_html(summary_dict):
     # Extract data with defaults
     meeting_subject = summary_dict.get("meeting_subject", "Meeting Summary")
     speakers = summary_dict.get("speakers", [])
+    participants = [
+        p for p in (summary_dict.get("participants") or [])
+        if isinstance(p, dict) and p.get("speaker")
+    ]
     action_items = summary_dict.get("action_items", [])
     discussion_topics = summary_dict.get("discussion_topics", [])
     resourcing = summary_dict.get("resourcing", [])
@@ -102,6 +110,7 @@ def render_summary_to_html(summary_dict):
         "ul { list-style-type: disc; margin: 10px 0; padding-left: 20px; }",
         "li { margin: 8px 0; line-height: 1.6; }",
         "strong { color: #333333; }",
+        ".share { color: #777777; font-size: 0.9em; }",
         "</style>",
         "</head>",
         "<body>",
@@ -111,8 +120,31 @@ def render_summary_to_html(summary_dict):
     # Meeting subject
     html_parts.append(f"<h2>{escape_html(meeting_subject)}</h2>")
     
+    def format_share(value):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return ""
+        text = "&lt;1%" if 0 < value < 1 else f"{value:.0f}%"
+        return f' <span class="share">({text} of words spoken)</span>'
+
+    # Participants (per-speaker section)
+    if participants:
+        html_parts.append("<h3>Participants</h3>")
+        html_parts.append("<ul>")
+        for person in participants:
+            entry = f"<strong>{escape_html(plain(person['speaker']))}</strong>"
+            entry += format_share(person.get("word_share_pct"))
+            contributions = person.get("contributions") or []
+            if isinstance(contributions, str):
+                contributions = [contributions]
+            if contributions:
+                entry += "<ul>" + "".join(
+                    f"<li>{escape_html(plain(c))}</li>" for c in contributions if c
+                ) + "</ul>"
+            html_parts.append(f"<li>{entry}</li>")
+        html_parts.append("</ul>")
+
     # Speakers
-    if speakers:
+    if speakers and not participants:
         html_parts.append("<h3>Speakers</h3>")
         html_parts.append("<ul>")
         for speaker in speakers:
