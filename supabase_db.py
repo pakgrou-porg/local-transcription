@@ -211,8 +211,15 @@ async def update_transcript(
     table: str,
     record_id: int,
     transcript: str,
+    seglst: Optional[list] = None,
+    seglst_column: Optional[str] = None,
 ) -> bool:
-    """Update record transcript field and updated_at."""
+    """
+    Update record transcript field and updated_at.
+
+    When both seglst and seglst_column are given, the structured SegLST
+    segments are written to that (jsonb) column in the same update.
+    """
     client = await get_supabase_client(url, service_key)
     
     now = utc_now_iso()
@@ -221,6 +228,8 @@ async def update_transcript(
         "transcript": transcript,
         "updated_at": now,
     }
+    if seglst is not None and seglst_column:
+        data[seglst_column] = seglst
     
     for attempt in range(MAX_RETRIES):
         try:

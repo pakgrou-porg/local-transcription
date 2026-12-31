@@ -43,9 +43,7 @@ def configure_pipeline_success_mocks(
     temp_dir = tmp_path / "archive_case"
     temp_dir.mkdir()
     temp_file = temp_dir / "meeting_archive.mp3"
-    wav_file = temp_dir / "meeting_archive_16k.mp3"
     temp_file.write_text("audio")
-    wav_file.write_text("normalized")
 
     patches = [
         patch("pipeline.auth.load_or_refresh_credentials", return_value=google_services),
@@ -57,8 +55,8 @@ def configure_pipeline_success_mocks(
         ),
         patch("pipeline.supabase_db.insert_record", new=AsyncMock(return_value=77)),
         patch("pipeline.drive.download_file_from_archive", return_value=str(temp_file)),
-        patch("pipeline.preprocess.preprocess_audio", return_value=str(wav_file)),
-        patch("pipeline.transcribe.transcribe_file", return_value="Transcript content long enough for validation"),
+        patch("pipeline.transcribe.is_service_available", return_value=True),
+        patch("pipeline.transcribe.transcribe_file_seglst", return_value=([], "Transcript content long enough for validation")),
         patch("pipeline.supabase_db.update_transcript", new=AsyncMock(return_value=True)),
         patch("pipeline.os.path.exists", return_value=False),
         patch(
@@ -473,9 +471,9 @@ class TestBatchPipeline:
         ), patch(
             "pipeline.drive.download_file_from_archive", return_value="/tmp/archive_case/no-transcript.mp3"
         ), patch(
-            "pipeline.preprocess.preprocess_audio", return_value="/tmp/archive_case/no-transcript_16k.mp3"
+            "pipeline.transcribe.is_service_available", return_value=True
         ), patch(
-            "pipeline.transcribe.transcribe_file", return_value="Recovered transcript text long enough to pass validation"
+            "pipeline.transcribe.transcribe_file_seglst", return_value=([], "Recovered transcript text long enough to pass validation")
         ), patch(
             "pipeline.supabase_db.update_transcript", new=AsyncMock(return_value=True)
         ), patch(

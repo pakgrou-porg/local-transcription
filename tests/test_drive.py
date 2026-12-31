@@ -47,6 +47,22 @@ class TestListAudioFiles:
         assert kwargs["orderBy"] == "createdTime desc"
         assert ".mp3" in kwargs["q"]
         assert ".wav" in kwargs["q"]
+        assert ".m4a" in kwargs["q"]
+
+    def test_list_audio_files_keeps_only_audio_suffixes(self):
+        mock_service = MagicMock()
+        mock_service.files().list.return_value.execute.return_value = {
+            "files": [
+                {"id": "1", "name": "standup.M4A"},
+                {"id": "2", "name": "notes.mp3.txt"},
+                {"id": "3", "name": "review.flac"},
+                {"id": "4", "name": "demo.mp4"},
+            ]
+        }
+
+        files = list_audio_files(mock_service, "folder_123")
+
+        assert [f["id"] for f in files] == ["1", "3"]
 
 
 class TestDownloadFile:

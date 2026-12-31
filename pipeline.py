@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 import auth
-import preprocess
 import transcribe
 import substitute
 import summarize
@@ -134,8 +133,11 @@ def get_supabase_table_name() -> str:
 
 
 def get_email_subject(file_name: str) -> str:
-    """Build a stable email subject from the audio filename."""
-    return file_name.replace(".mp3", "").replace(".wav", "")
+    """Build a stable email subject from the audio filename (extension removed)."""
+    path = Path(file_name)
+    if path.suffix.lower() in drive.AUDIO_EXTENSIONS:
+        return path.stem
+    return file_name
 
 
 def cleanup_local_artifacts(*paths: Optional[str]) -> None:
@@ -143,8 +145,8 @@ def cleanup_local_artifacts(*paths: Optional[str]) -> None:
     Remove temporary processing directories created for downloaded audio.
 
     The pipeline downloads Drive files into a temp directory prefixed with
-    `archive_`; normalized audio is written into the same directory. Cleanup is
-    restricted to those temp roots to avoid deleting unrelated files.
+    `archive_`. Cleanup is restricted to those temp roots to avoid deleting
+    unrelated files.
     """
     temp_root = Path(tempfile.gettempdir()).resolve()
     cleanup_dirs = set()
@@ -287,6 +289,47 @@ def needs_recovery_transcript_rebuild(
     return not transcribe.verify_transcript(transcript)
 
 
+async def transcribe_and_store(
+    supabase_url: str,
+    service_key: str,
+    table: str,
+    record_id: int,
+    audio_file: str,
+    drive_file_id: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Transcribe audio, persist the result, and mark the record 'transcribed'.
+
+    The rendered speaker-labelled text goes to the transcript column. If
+    SUPABASE_SEGLST_COLUMN is set, the structured SegLST segments are written to
+    that jsonb column in the same update.
+
+    Returns the rendered transcript text, or None on failure (the record is
+    marked 'error').
+    """
+    result = transcribe.transcribe_file_seglst(audio_file, session_id=drive_file_id)
+    if not result:
+        await supabase_db.update_state(
+            supabase_url, service_key, table, record_id, "error"
+        )
+        return None
+
+    segments, transcript = result
+    await supabase_db.update_transcript(
+        supabase_url,
+        service_key,
+        table,
+        record_id,
+        transcript,
+        seglst=segments,
+        seglst_column=os.getenv("SUPABASE_SEGLST_COLUMN") or None,
+    )
+    await supabase_db.update_state(
+        supabase_url, service_key, table, record_id, "transcribed"
+    )
+    return transcript
+
+
 async def rebuild_transcript_from_archive(
     supabase_url: str,
     service_key: str,
@@ -298,6 +341,9 @@ async def rebuild_transcript_from_archive(
 ) -> Optional[str]:
     """
     Rebuild transcript by downloading archived recording and re-transcribing it.
+
+    If the transcription service is unreachable the record is left in its
+    current state (it is retried on the next run) and None is returned.
     """
     if not drive_file_id:
         logger.error("  Cannot rebuild transcript: missing drive_file_id")
@@ -306,8 +352,11 @@ async def rebuild_transcript_from_archive(
         )
         return None
 
+    if not transcribe.is_service_available():
+        logger.warning("  Transcription service unavailable; will retry rebuild next run")
+        return None
+
     temp_file = None
-    wav_file = None
 
     try:
         temp_file = drive.download_file_from_archive(drive_service, drive_file_id, file_name)
@@ -318,33 +367,18 @@ async def rebuild_transcript_from_archive(
             )
             return None
 
-        wav_file = preprocess.preprocess_audio(temp_file)
-        if not wav_file:
-            logger.error("  Audio preprocessing failed")
-            await supabase_db.update_state(
-                supabase_url, service_key, table, record_id, "error"
-            )
-            return None
-
-        transcript = transcribe.transcribe_file(wav_file)
+        transcript = await transcribe_and_store(
+            supabase_url, service_key, table, record_id, temp_file, drive_file_id
+        )
         if not transcript:
             logger.error("  Re-transcription failed")
-            await supabase_db.update_state(
-                supabase_url, service_key, table, record_id, "error"
-            )
             return None
 
-        await supabase_db.update_transcript(
-            supabase_url, service_key, table, record_id, transcript
-        )
-        await supabase_db.update_state(
-            supabase_url, service_key, table, record_id, "transcribed"
-        )
         logger.info(f"  Rebuilt transcript: {len(transcript)} characters")
         return transcript
 
     finally:
-        cleanup_local_artifacts(temp_file, wav_file)
+        cleanup_local_artifacts(temp_file)
 
 
 async def resume_interrupted_jobs(
@@ -355,12 +389,17 @@ async def resume_interrupted_jobs(
     gmail_service,
     source_folder_name: str,
     archive_folder_name: str,
-) -> bool:
-    """Resume any in-progress records that have not yet been completed."""
+) -> Optional[bool]:
+    """
+    Resume any in-progress records that have not yet been completed.
+
+    Returns None when there was nothing to resume, True when every interrupted
+    job completed, and False when at least one job failed.
+    """
     logger.info("STEP[3-4]: Checking for interrupted jobs (startup recovery)")
     jobs = await supabase_db.get_interrupted_jobs(supabase_url, service_key, table)
     if not jobs:
-        return False
+        return None
 
     source_folder_id = drive.resolve_source_folder_id(drive_service, source_folder_name)
     if not source_folder_id:
@@ -489,7 +528,7 @@ async def run_normal_pipeline() -> bool:
 
     16-step pipeline:
     1-4: Load config, authenticate, check startup recovery
-    5-9: Download, preprocess, transcribe, archive
+    5-9: Check ASR service, download, transcribe original audio, archive
     9-14: Archive, summarize, render, email, update state
     15-16: Log completion, return
     """
@@ -533,6 +572,7 @@ async def run_normal_pipeline() -> bool:
         if recovered:
             logger.info("=" * 70)
             return True
+        recovery_failed = recovered is False
 
     except Exception as e:
         logger.error(f"Startup recovery error: {e}")
@@ -553,7 +593,8 @@ async def run_normal_pipeline() -> bool:
             logger.info("No audio files in source folder")
             logger.info("Pipeline complete (no files)")
             logger.info("=" * 70)
-            return True
+            # A failed recovery must still surface as a failed run.
+            return not recovery_failed
 
         file_to_process = files[0]
         file_id = file_to_process["id"]
@@ -563,6 +604,12 @@ async def run_normal_pipeline() -> bool:
         logger.info(f"  Selected: {file_name} ({file_size} bytes)")
     except Exception as e:
         logger.error(f"Source folder error: {e}")
+        return False
+
+    # Check the ASR service before creating a record, so an offline service
+    # leaves the file queued instead of producing an 'error' record.
+    if not transcribe.is_service_available():
+        logger.error("Transcription service unavailable; leaving file queued for next run")
         return False
 
     # Insert database record
@@ -580,7 +627,6 @@ async def run_normal_pipeline() -> bool:
         return False
 
     temp_file = None
-    wav_file = None
 
     try:
         # STEP[6]: Download file
@@ -596,34 +642,16 @@ async def run_normal_pipeline() -> bool:
             return False
         logger.info(f"  Downloaded: {temp_file}")
 
-        # STEP[7]: Preprocess audio
-        logger.info("STEP[7]: Preprocessing audio (ffmpeg)")
-        wav_file = preprocess.preprocess_audio(temp_file)
-        if not wav_file:
-            logger.error("Preprocessing failed")
-            await supabase_db.update_state(
-                supabase_url, service_key, table, record_id, "error"
-            )
-            return False
-        logger.info(f"  Preprocessed: {wav_file}")
-
-        # STEP[8]: Transcribe
-        logger.info("STEP[8]: Transcribing audio")
-        transcript = transcribe.transcribe_file(wav_file)
+        # STEP[7-8]: Transcribe the original recording. The ASR server
+        # normalizes audio itself, so there is no local re-encode.
+        logger.info("STEP[7-8]: Transcribing audio")
+        transcript = await transcribe_and_store(
+            supabase_url, service_key, table, record_id, temp_file, file_id
+        )
         if not transcript:
             logger.error("Transcription failed")
-            await supabase_db.update_state(
-                supabase_url, service_key, table, record_id, "error"
-            )
             return False
         logger.info(f"  Transcript: {len(transcript)} characters")
-
-        await supabase_db.update_transcript(
-            supabase_url, service_key, table, record_id, transcript
-        )
-        await supabase_db.update_state(
-            supabase_url, service_key, table, record_id, "transcribed"
-        )
 
         # STEP[9]: Move to archive after successful transcription
         logger.info("STEP[9]: Moving file to archive after transcription")
@@ -709,7 +737,7 @@ async def run_normal_pipeline() -> bool:
         )
         return False
     finally:
-        cleanup_local_artifacts(temp_file, wav_file)
+        cleanup_local_artifacts(temp_file)
 
     # STEP[15-16]: Log completion
     logger.info("STEP[15-16]: Pipeline complete")

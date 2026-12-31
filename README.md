@@ -10,8 +10,7 @@ Production-grade Python package for processing audio meeting recordings from Goo
 - **main.py** — CLI entry point, logging, `normal` and `batch` modes
 - **pipeline.py** — Orchestrates the normal cron pipeline and batch reprocessing
 - **auth.py** — Google OAuth2 authentication with token persistence and refresh
-- **preprocess.py** — Audio normalization to 16kHz mono using ffmpeg
-- **transcribe.py** — HTTP transcription service client and transcript validation
+- **transcribe.py** — Client for the diarizing multitalker ASR service (SegLST output), health check, and transcript validation
 - **substitute.py** — Name/term substitution support for transcripts and summary JSON
 - **summarize.py** — Multi-provider summarization client for Docker, LMStudio, OpenRouter
 - **render.py** — Summary-to-HTML renderer for Gmail-safe email content
@@ -51,9 +50,7 @@ python -m pytest tests/ -q
 
 ### Prerequisites
 - **Python 3.10+**: Ensure Python is installed and available in PATH.
-- **ffmpeg**: Required for audio preprocessing.
-  - **Linux**: `sudo apt install ffmpeg` (Ubuntu/Debian) or equivalent for your distro.
-  - **Windows**: Download from [ffmpeg.org](https://ffmpeg.org/download.html) and add to PATH, or use `winget install ffmpeg`.
+- **Transcription service**: the NVIDIA multitalker ASR server (`TRANSCRIBE_BASE_URL`). It normalizes audio itself, so ffmpeg is not needed on this host.
 - **Google OAuth2 Credentials**: Download client secrets JSON from Google Cloud Console.
 - **Supabase Account**: Set up database and obtain URL/service key.
 - **Network Access**: Ensure endpoints for transcription, summarization, and Gmail API are reachable.
@@ -135,14 +132,15 @@ python main.py batch --month 2026-04
 python main.py batch --recent 20
 ```
 
-Rows with state `error` or `new`, missing transcript text, or invalid transcript text are rebuilt from the stored Google Drive file ID. The pipeline downloads the recording from `ai_sources` or `archive`, preprocesses it, retranscribes it, applies substitutions, summarizes it, renders HTML, sends email, archives the Drive file, and updates Supabase.
+Rows with state `error` or `new`, missing transcript text, or invalid transcript text are rebuilt from the stored Google Drive file ID. The pipeline downloads the recording from `ai_sources` or `archive`, retranscribes the original file, applies substitutions, summarizes it, renders HTML, sends email, archives the Drive file, and updates Supabase.
 
 ## Pipeline Behavior
 - `pipeline.py` performs startup recovery for interrupted and recoverable `error` jobs before processing new source audio
 - startup recovery retries missing or failed transcript, summary, HTML rendering, archive, email delivery, and terminal-state updates based on the row's saved data
-- downloads audio from Drive
-- preprocesses to 16kHz mono
-- transcribes and validates transcript text
+- checks the transcription service (`TRANSCRIBE_HEALTH_PATH`) before downloading; if it is unreachable, queued files stay in the source folder and records keep their state for the next run
+- downloads audio from Drive (`.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.opus`)
+- uploads the original recording unchanged; the ASR server converts it to 16 kHz mono PCM, so there is no lossy local re-encode
+- transcribes with speaker diarization and validates transcript text
 - archives newly discovered audio after successful transcription
 - applies substitutions
 - summarizes with LLM
@@ -156,11 +154,14 @@ All summary modules honor this structure:
 {
   "meeting_subject": "string",
   "speakers": ["string"],
+  "participants": [{"speaker": "string", "word_share_pct": 0.0, "contributions": ["string"]}],
   "action_items": [{"assigned_to": "string", "action": "string"}],
   "discussion_topics": ["string"],
-  "resourcing": ["string"]
+  "resourcing": ["string"],
+  "speaker_map": {"speaker_0": "Name or null"}
 }
 ```
+`participants` is the per-speaker section of the email: one entry per person who actually spoke (diarization labels mapped to the same name are combined), ordered by share of words spoken, which is counted from the transcript rather than estimated by the model, with the points and commitments the summarizer attributed to them. `speaker_map` is inferred by the summarizer from the dialogue, validated against the labels actually present in the transcript, and used to replace `speaker_N` labels in the summary text. Transcripts longer than `SUMMARIZER_MAX_INPUT_CHARS` (default 80000) are summarized in parts and merged.
 
 ## Notes
 - Secrets must only be stored in `.env`

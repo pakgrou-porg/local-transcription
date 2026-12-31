@@ -24,11 +24,9 @@ class TestHousekeeping:
     def test_cleanup_local_artifacts_removes_archive_temp_directory(self):
         temp_dir = Path(tempfile.mkdtemp(prefix="archive_"))
         temp_file = temp_dir / "meeting_archive.mp3"
-        wav_file = temp_dir / "meeting_archive_16k.mp3"
         temp_file.write_text("audio")
-        wav_file.write_text("normalized")
 
-        pipeline.cleanup_local_artifacts(str(temp_file), str(wav_file))
+        pipeline.cleanup_local_artifacts(str(temp_file))
 
         assert not temp_dir.exists()
 
@@ -201,7 +199,9 @@ class TestRecoveryAndCleanup:
         ), patch(
             "pipeline.drive.download_file_from_archive", return_value=str(temp_file)
         ), patch(
-            "pipeline.preprocess.preprocess_audio", side_effect=RuntimeError("ffmpeg failed")
+            "pipeline.transcribe.is_service_available", return_value=True
+        ), patch(
+            "pipeline.transcribe.transcribe_file_seglst", side_effect=RuntimeError("upload failed")
         ), patch(
             "pipeline.supabase_db.update_state", new=AsyncMock(return_value=True)
         ):
@@ -209,3 +209,124 @@ class TestRecoveryAndCleanup:
 
         assert success is False
         assert not temp_dir.exists()
+
+
+class TestTranscriptionServiceGuard:
+    @pytest.mark.parametrize(
+        "name,subject",
+        [
+            ("2026_12_21_meeting.mp3", "2026_12_21_meeting"),
+            ("standup.M4A", "standup"),
+            ("review.flac", "review"),
+            ("notes.v2", "notes.v2"),
+        ],
+    )
+    def test_email_subject_strips_audio_extension(self, name, subject):
+        assert pipeline.get_email_subject(name) == subject
+
+    @pytest.mark.asyncio
+    async def test_normal_pipeline_leaves_file_queued_when_service_down(self):
+        with patch(
+            "pipeline.auth.load_or_refresh_credentials",
+            return_value=(object(), object()),
+        ), patch(
+            "pipeline.supabase_db.get_interrupted_jobs", new=AsyncMock(return_value=[])
+        ), patch(
+            "pipeline.drive.resolve_source_folder_id", return_value="source-folder"
+        ), patch(
+            "pipeline.drive.list_audio_files",
+            return_value=[{"id": "file-123", "name": "meeting.m4a", "size": 1024}],
+        ), patch(
+            "pipeline.transcribe.is_service_available", return_value=False
+        ), patch(
+            "pipeline.supabase_db.insert_record", new=AsyncMock(return_value=22)
+        ) as mock_insert, patch(
+            "pipeline.drive.download_file_from_archive"
+        ) as mock_download:
+            success = await pipeline.run_normal_pipeline()
+
+        assert success is False
+        mock_insert.assert_not_awaited()
+        mock_download.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_normal_pipeline_uploads_original_download(self, tmp_path):
+        original = tmp_path / "meeting_archive.m4a"
+        original.write_text("audio")
+
+        with patch(
+            "pipeline.auth.load_or_refresh_credentials",
+            return_value=(object(), object()),
+        ), patch(
+            "pipeline.supabase_db.get_interrupted_jobs", new=AsyncMock(return_value=[])
+        ), patch(
+            "pipeline.drive.resolve_source_folder_id", return_value="source-folder"
+        ), patch(
+            "pipeline.drive.list_audio_files",
+            return_value=[{"id": "file-123", "name": "meeting.m4a", "size": 1024}],
+        ), patch(
+            "pipeline.transcribe.is_service_available", return_value=True
+        ), patch(
+            "pipeline.supabase_db.insert_record", new=AsyncMock(return_value=22)
+        ), patch(
+            "pipeline.drive.download_file_from_archive", return_value=str(original)
+        ), patch(
+            "pipeline.transcribe.transcribe_file_seglst", return_value=None
+        ) as mock_transcribe, patch(
+            "pipeline.supabase_db.update_state", new=AsyncMock(return_value=True)
+        ):
+            success = await pipeline.run_normal_pipeline()
+
+        assert success is False
+        mock_transcribe.assert_called_once_with(str(original), session_id="file-123")
+
+    @pytest.mark.asyncio
+    async def test_rebuild_keeps_record_state_when_service_down(self):
+        with patch(
+            "pipeline.transcribe.is_service_available", return_value=False
+        ), patch(
+            "pipeline.drive.download_file_from_archive"
+        ) as mock_download, patch(
+            "pipeline.supabase_db.update_state", new=AsyncMock(return_value=True)
+        ) as mock_update_state:
+            transcript = await pipeline.rebuild_transcript_from_archive(
+                "https://test.supabase.co",
+                "service-key",
+                "meetings",
+                7,
+                "meeting.mp3",
+                "file-7",
+                object(),
+            )
+
+        assert transcript is None
+        mock_download.assert_not_called()
+        mock_update_state.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failed_recovery_with_empty_source_reports_failure(self):
+        with patch(
+            "pipeline.auth.load_or_refresh_credentials",
+            return_value=(object(), object()),
+        ), patch(
+            "pipeline.resume_interrupted_jobs", new=AsyncMock(return_value=False)
+        ), patch(
+            "pipeline.drive.resolve_source_folder_id", return_value="source-folder"
+        ), patch(
+            "pipeline.drive.list_audio_files", return_value=[]
+        ):
+            assert await pipeline.run_normal_pipeline() is False
+
+    @pytest.mark.asyncio
+    async def test_no_jobs_and_empty_source_reports_success(self):
+        with patch(
+            "pipeline.auth.load_or_refresh_credentials",
+            return_value=(object(), object()),
+        ), patch(
+            "pipeline.resume_interrupted_jobs", new=AsyncMock(return_value=None)
+        ), patch(
+            "pipeline.drive.resolve_source_folder_id", return_value="source-folder"
+        ), patch(
+            "pipeline.drive.list_audio_files", return_value=[]
+        ):
+            assert await pipeline.run_normal_pipeline() is True

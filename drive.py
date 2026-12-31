@@ -7,6 +7,10 @@ from typing import Optional, List
 
 logger = logging.getLogger(__name__)
 
+# Audio formats picked up from the source folder. The ASR server decodes any of
+# these with ffmpeg, so files are uploaded as-is.
+AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus")
+
 
 def resolve_folder_by_name(drive_service, folder_name: str, parent_id: str = "root") -> Optional[str]:
     """
@@ -88,23 +92,24 @@ def resolve_archive_folder_id(
 
 def list_audio_files(drive_service, folder_id: str) -> List[dict]:
     """
-    List all .mp3 and .wav files in a folder.
-    
+    List all audio files (see AUDIO_EXTENSIONS) in a folder.
+
     Returns untrashed files only, in descending creation order.
-    
+
     Args:
         drive_service: Authenticated Google Drive service object
         folder_id (str): Folder ID to search
-        
+
     Returns:
         List[dict]: List of files with id, name, size, createdTime
     """
     try:
+        name_filter = " or ".join(f"name contains '{ext}'" for ext in AUDIO_EXTENSIONS)
         query = (
-            f"(name contains '.mp3' or name contains '.wav') "
+            f"({name_filter}) "
             f"and '{folder_id}' in parents and trashed=false"
         )
-        
+
         results = drive_service.files().list(
             q=query,
             spaces="drive",
@@ -112,8 +117,12 @@ def list_audio_files(drive_service, folder_id: str) -> List[dict]:
             fields="files(id, name, size, createdTime)",
             orderBy="createdTime desc"
         ).execute()
-        
-        files = results.get("files", [])
+
+        # Drive's "contains" is a loose token match; keep only real audio suffixes.
+        files = [
+            f for f in results.get("files", [])
+            if Path(f.get("name", "")).suffix.lower() in AUDIO_EXTENSIONS
+        ]
         logger.info(f"Found {len(files)} audio files in folder {folder_id}")
         return files
     
