@@ -10,6 +10,8 @@ from transcribe import (
     transcribe_audio_seglst,
     transcribe_file_seglst,
     transcribe_file,
+    is_service_available,
+    _content_type_for_path,
     TranscriptionError
 )
 
@@ -327,3 +329,53 @@ class TestTranscribeFile:
 
         with patch("requests.post", return_value=self._mock_response([seg("a", 0, 1, "Short")])):
             assert transcribe_file_seglst(str(synthetic_wav)) is None
+
+
+class TestServiceAvailability:
+    def test_available_when_health_endpoint_answers(self, monkeypatch):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080/")
+        with patch("transcribe.requests.get") as mock_get:
+            mock_get.return_value.raise_for_status.return_value = None
+            assert is_service_available() is True
+        assert mock_get.call_args.args[0] == "http://asus:8080/openapi.json"
+
+    def test_health_path_is_configurable(self, monkeypatch):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+        monkeypatch.setenv("TRANSCRIBE_HEALTH_PATH", "/health")
+        with patch("transcribe.requests.get") as mock_get:
+            is_service_available()
+        assert mock_get.call_args.args[0] == "http://asus:8080/health"
+
+    def test_unavailable_on_connection_error(self, monkeypatch, caplog):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+        with patch(
+            "transcribe.requests.get",
+            side_effect=requests.ConnectionError("Connection refused"),
+        ):
+            assert is_service_available() is False
+        assert "unavailable" in caplog.text
+
+    def test_unavailable_on_http_error(self, monkeypatch):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+        with patch("transcribe.requests.get") as mock_get:
+            mock_get.return_value.raise_for_status.side_effect = requests.HTTPError("502")
+            assert is_service_available() is False
+
+    def test_missing_base_url_raises(self, monkeypatch):
+        monkeypatch.delenv("TRANSCRIBE_BASE_URL", raising=False)
+        with pytest.raises(TranscriptionError):
+            is_service_available()
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("a.mp3", "audio/mpeg"),
+        ("a.M4A", "audio/mp4"),
+        ("a.ogg", "audio/ogg"),
+        ("a.opus", "audio/ogg"),
+        ("a.xyz", "application/octet-stream"),
+    ],
+)
+def test_content_type_for_original_uploads(name, expected):
+    assert _content_type_for_path(name) == expected

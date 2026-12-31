@@ -7,6 +7,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 DEFAULT_ENDPOINT_PATH = "/transcribe"
+DEFAULT_HEALTH_PATH = "/openapi.json"
 DEFAULT_TIMEOUT_SECONDS = 3600
 CONNECT_TIMEOUT_SECONDS = 10
 
@@ -74,7 +75,35 @@ def _content_type_for_path(audio_file_path):
         ".wav": "audio/wav",
         ".flac": "audio/flac",
         ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".opus": "audio/ogg",
     }.get(suffix, "application/octet-stream")
+
+
+def _service_url(path):
+    base_url = os.getenv("TRANSCRIBE_BASE_URL")
+    if not base_url:
+        raise TranscriptionError("TRANSCRIBE_BASE_URL not set in .env")
+    return base_url.rstrip("/") + "/" + path.lstrip("/")
+
+
+def is_service_available():
+    """
+    Return True if the transcription service answers its health endpoint.
+
+    GETs TRANSCRIBE_BASE_URL plus TRANSCRIBE_HEALTH_PATH (default
+    /openapi.json, which every FastAPI server exposes; point it at /health once
+    the server provides one). Used before downloading audio so an offline
+    service does not turn queued recordings into 'error' records.
+    """
+    url = _service_url(os.getenv("TRANSCRIBE_HEALTH_PATH", DEFAULT_HEALTH_PATH))
+    try:
+        response = requests.get(url, timeout=CONNECT_TIMEOUT_SECONDS)
+        response.raise_for_status()
+    except requests.RequestException as e:
+        logger.warning(f"Transcription service unavailable ({url}): {e}")
+        return False
+    return True
 
 
 def validate_seglst(payload):
@@ -191,10 +220,11 @@ def transcribe_audio_seglst(audio_file_path, session_id=None):
 
     POSTs multipart/form-data (field "file") to TRANSCRIBE_BASE_URL plus
     TRANSCRIBE_ENDPOINT_PATH (default /transcribe). The service handles files of
-    any size, so there is no client-side chunking.
+    any size and normalizes audio itself (ffmpeg to 16 kHz mono PCM), so the
+    original recording is uploaded without chunking or re-encoding.
 
     Args:
-        audio_file_path (str or Path): Path to normalized audio file
+        audio_file_path (str or Path): Path to the original audio file
         session_id (str, optional): Overrides the service-supplied session_id
             on every segment (the service reports its own internal file name)
 
@@ -206,13 +236,8 @@ def transcribe_audio_seglst(audio_file_path, session_id=None):
     """
     audio_file_path = Path(audio_file_path)
 
-    base_url = os.getenv("TRANSCRIBE_BASE_URL")
-    if not base_url:
-        raise TranscriptionError("TRANSCRIBE_BASE_URL not set in .env")
-
+    endpoint = _service_url(os.getenv("TRANSCRIBE_ENDPOINT_PATH", DEFAULT_ENDPOINT_PATH))
     timeout = int(os.getenv("TRANSCRIBE_TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT_SECONDS)))
-    endpoint_path = os.getenv("TRANSCRIBE_ENDPOINT_PATH", DEFAULT_ENDPOINT_PATH)
-    endpoint = base_url.rstrip("/") + "/" + endpoint_path.lstrip("/")
 
     if not audio_file_path.exists():
         logger.error(f"Audio file not found: {audio_file_path}")
