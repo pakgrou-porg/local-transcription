@@ -154,6 +154,32 @@ class TestTranscriptVerification:
         assert verify_transcript([]) is False
 
 
+class TestDiarizedTranscriptVerification:
+    def test_diarized_transcript_may_say_action_items(self):
+        text = (
+            "[00:01] speaker_0: Okay, action items: Bipin owns the Jira migration.\n"
+            "[00:09] speaker_1: And discussion topics: we still need the compliance review."
+        )
+        assert verify_transcript(text) is True
+
+    def test_diarized_transcript_with_hours_and_names(self):
+        text = "[1:02:03] Karl: Meeting subject: let us wrap up the quarterly planning review now."
+        assert verify_transcript(text) is True
+
+    def test_rendered_seglst_round_trip_passes(self):
+        segments = validate_seglst(SAMPLE_SEGLST + [
+            seg("speaker_1", 9.0, 12.0, "Action items: I will send the notes afterwards."),
+        ])
+        assert verify_transcript(render_seglst(segments)) is True
+
+    def test_diarized_transcript_still_needs_length(self):
+        assert verify_transcript("[00:01] speaker_0: Hi.") is False
+
+    def test_unlabelled_summary_text_still_rejected(self):
+        text = "Summary of the call. Action items: follow up with the vendor about the renewal."
+        assert verify_transcript(text) is False
+
+
 class TestSegLSTValidation:
     """Test suite for SegLST validation and rendering."""
 

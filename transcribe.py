@@ -1,4 +1,5 @@
 import os
+import re
 import logging
 import requests
 from pathlib import Path
@@ -10,6 +11,9 @@ DEFAULT_ENDPOINT_PATH = "/transcribe"
 DEFAULT_HEALTH_PATH = "/openapi.json"
 DEFAULT_TIMEOUT_SECONDS = 3600
 CONNECT_TIMEOUT_SECONDS = 10
+
+# A rendered SegLST turn: "[MM:SS] speaker_0: text" or "[H:MM:SS] Name: text"
+DIARIZED_LINE_RE = re.compile(r"^\[\d+(?::\d{2}){1,2}\] [^:\n]+: ")
 
 
 class TranscriptionError(Exception):
@@ -27,6 +31,10 @@ def verify_transcript(transcript):
     - Must not contain "action items:" (marker of auto-generated summary)
     - Must not contain "discussion topics:" (marker of auto-generated summary)
     - Must not start with "meeting subject:" (marker of auto-generated summary)
+
+    The summary-marker rules only apply to unlabelled text. A diarized
+    transcript (first line "[MM:SS] speaker: ...") cannot be a summary that was
+    saved by mistake, and people legitimately say "action items:" in meetings.
 
     Args:
         transcript (str): Text to verify
@@ -48,6 +56,9 @@ def verify_transcript(transcript):
     if stripped.startswith("{"):
         logger.warning(f"Transcript appears to be JSON (invalid): {stripped[:100]}")
         return False
+
+    if DIARIZED_LINE_RE.match(stripped):
+        return True
 
     # Check for summary markers
     lower = stripped.lower()
