@@ -103,9 +103,9 @@ def is_service_available():
     Return True if the transcription service answers its health endpoint.
 
     GETs TRANSCRIBE_BASE_URL plus TRANSCRIBE_HEALTH_PATH (default
-    /openapi.json, which every FastAPI server exposes; point it at /health once
-    the server provides one). Used before downloading audio so an offline
-    service does not turn queued recordings into 'error' records.
+    /openapi.json: the ASR server has no dedicated health route, but as a
+    FastAPI app it always serves its schema). Used before downloading audio so
+    an offline service does not turn queued recordings into 'error' records.
     """
     url = _service_url(os.getenv("TRANSCRIBE_HEALTH_PATH", DEFAULT_HEALTH_PATH))
     try:
