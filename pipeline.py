@@ -287,6 +287,47 @@ def needs_recovery_transcript_rebuild(
     return not transcribe.verify_transcript(transcript)
 
 
+async def transcribe_and_store(
+    supabase_url: str,
+    service_key: str,
+    table: str,
+    record_id: int,
+    audio_file: str,
+    drive_file_id: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Transcribe audio, persist the result, and mark the record 'transcribed'.
+
+    The rendered speaker-labelled text goes to the transcript column. If
+    SUPABASE_SEGLST_COLUMN is set, the structured SegLST segments are written to
+    that jsonb column in the same update.
+
+    Returns the rendered transcript text, or None on failure (the record is
+    marked 'error').
+    """
+    result = transcribe.transcribe_file_seglst(audio_file, session_id=drive_file_id)
+    if not result:
+        await supabase_db.update_state(
+            supabase_url, service_key, table, record_id, "error"
+        )
+        return None
+
+    segments, transcript = result
+    await supabase_db.update_transcript(
+        supabase_url,
+        service_key,
+        table,
+        record_id,
+        transcript,
+        seglst=segments,
+        seglst_column=os.getenv("SUPABASE_SEGLST_COLUMN") or None,
+    )
+    await supabase_db.update_state(
+        supabase_url, service_key, table, record_id, "transcribed"
+    )
+    return transcript
+
+
 async def rebuild_transcript_from_archive(
     supabase_url: str,
     service_key: str,
@@ -326,20 +367,13 @@ async def rebuild_transcript_from_archive(
             )
             return None
 
-        transcript = transcribe.transcribe_file(wav_file)
+        transcript = await transcribe_and_store(
+            supabase_url, service_key, table, record_id, wav_file, drive_file_id
+        )
         if not transcript:
             logger.error("  Re-transcription failed")
-            await supabase_db.update_state(
-                supabase_url, service_key, table, record_id, "error"
-            )
             return None
 
-        await supabase_db.update_transcript(
-            supabase_url, service_key, table, record_id, transcript
-        )
-        await supabase_db.update_state(
-            supabase_url, service_key, table, record_id, "transcribed"
-        )
         logger.info(f"  Rebuilt transcript: {len(transcript)} characters")
         return transcript
 
@@ -609,21 +643,13 @@ async def run_normal_pipeline() -> bool:
 
         # STEP[8]: Transcribe
         logger.info("STEP[8]: Transcribing audio")
-        transcript = transcribe.transcribe_file(wav_file)
+        transcript = await transcribe_and_store(
+            supabase_url, service_key, table, record_id, wav_file, file_id
+        )
         if not transcript:
             logger.error("Transcription failed")
-            await supabase_db.update_state(
-                supabase_url, service_key, table, record_id, "error"
-            )
             return False
         logger.info(f"  Transcript: {len(transcript)} characters")
-
-        await supabase_db.update_transcript(
-            supabase_url, service_key, table, record_id, transcript
-        )
-        await supabase_db.update_state(
-            supabase_url, service_key, table, record_id, "transcribed"
-        )
 
         # STEP[9]: Move to archive after successful transcription
         logger.info("STEP[9]: Moving file to archive after transcription")

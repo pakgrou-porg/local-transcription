@@ -5,11 +5,30 @@ import requests
 
 from transcribe import (
     verify_transcript,
-    transcribe_audio,
+    validate_seglst,
+    render_seglst,
+    transcribe_audio_seglst,
+    transcribe_file_seglst,
     transcribe_file,
-    split_audio_for_upload,
     TranscriptionError
 )
+
+
+def seg(speaker, start, end, words, session_id="normalized_16k_mono"):
+    return {
+        "speaker": speaker,
+        "start_time": start,
+        "end_time": end,
+        "words": words,
+        "session_id": session_id,
+    }
+
+
+SAMPLE_SEGLST = [
+    seg("speaker_1", 6.0, 8.0, "Sounds good to me, let us get started."),
+    seg("speaker_0", 1.68, 5.76, "This meeting is to plan for Jira and compliance."),
+    seg("speaker_0", 5.8, 6.5, "Everyone ready?"),
+]
 
 
 class TestTranscriptVerification:
@@ -133,274 +152,178 @@ class TestTranscriptVerification:
         assert verify_transcript([]) is False
 
 
+class TestSegLSTValidation:
+    """Test suite for SegLST validation and rendering."""
+
+    def test_valid_payload_is_sorted_and_cleaned(self):
+        result = validate_seglst(SAMPLE_SEGLST)
+        assert [s["start_time"] for s in result] == [1.68, 5.8, 6.0]
+
+    def test_overlapping_segments_are_allowed(self):
+        result = validate_seglst([seg("a", 0, 5, "one"), seg("b", 3, 8, "two")])
+        assert len(result) == 2
+
+    def test_empty_text_segments_are_dropped(self):
+        result = validate_seglst([seg("a", 0, 1, "   "), seg("a", 1, 2, "kept")])
+        assert [s["words"] for s in result] == ["kept"]
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"text": "legacy shape"},
+            [],
+            ["not a dict"],
+            [seg("", 0, 1, "x")],
+            [seg("a", 5, 1, "x")],
+            [seg("a", -1, 1, "x")],
+            [seg("a", "0", 1, "x")],
+            [{"speaker": "a", "start_time": 0, "end_time": 1, "words": ["x"]}],
+            [seg("a", 0, 1, "   ")],
+        ],
+    )
+    def test_invalid_payloads_return_none(self, payload):
+        assert validate_seglst(payload) is None
+
+    def test_render_merges_consecutive_same_speaker(self):
+        text = render_seglst(validate_seglst(SAMPLE_SEGLST))
+        assert text.splitlines() == [
+            "[00:01] speaker_0: This meeting is to plan for Jira and compliance. Everyone ready?",
+            "[00:06] speaker_1: Sounds good to me, let us get started.",
+        ]
+
+    def test_render_uses_hours_for_long_meetings(self):
+        text = render_seglst([seg("a", 3700, 3705, "late")])
+        assert text == "[1:01:40] a: late"
+
+    def test_render_empty(self):
+        assert render_seglst([]) == ""
+
+
 class TestTranscriptionService:
     """Test suite for transcription service integration."""
-    
-    def test_successful_transcription_returns_text(self, monkeypatch, synthetic_wav):
-        """
-        Test successful transcription service call.
-        
-        Mocks HTTP response with valid transcript JSON.
-        
-        Verifies:
-        - Response parsed correctly
-        - Transcript text extracted
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-        
-        mock_response = MagicMock()
-        mock_response.json.return_value = {"text": "This is a valid test transcript with enough content to pass verification checks"}
-        
-        with patch("requests.post", return_value=mock_response):
-            result = transcribe_audio(str(synthetic_wav))
-            
-            assert result is not None
-            assert isinstance(result, str)
-            assert "valid test transcript" in result
-    
+
+    def _mock_response(self, payload):
+        response = MagicMock()
+        response.json.return_value = payload
+        return response
+
+    def test_successful_transcription_returns_segments(self, monkeypatch, synthetic_wav):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+
+        with patch("requests.post", return_value=self._mock_response(SAMPLE_SEGLST)) as mock_post:
+            result = transcribe_audio_seglst(str(synthetic_wav))
+
+        assert len(result) == 3
+        call = mock_post.call_args
+        assert call.args[0] == "http://asus:8080/transcribe"
+        assert set(call.kwargs["files"]) == {"file"}
+        assert "data" not in call.kwargs
+
+    def test_session_id_is_overridden(self, monkeypatch, synthetic_wav):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+
+        with patch("requests.post", return_value=self._mock_response(SAMPLE_SEGLST)):
+            result = transcribe_audio_seglst(str(synthetic_wav), session_id="drive-123")
+
+        assert {s["session_id"] for s in result} == {"drive-123"}
+
+    def test_endpoint_path_is_configurable(self, monkeypatch, synthetic_wav):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080/")
+        monkeypatch.setenv("TRANSCRIBE_ENDPOINT_PATH", "v2/transcribe")
+
+        with patch("requests.post", return_value=self._mock_response(SAMPLE_SEGLST)) as mock_post:
+            transcribe_audio_seglst(str(synthetic_wav))
+
+        assert mock_post.call_args.args[0] == "http://asus:8080/v2/transcribe"
+
     def test_http_error_returns_none_and_logs(self, monkeypatch, synthetic_wav, caplog):
-        """
-        Test that HTTP errors return None.
-        
-        Verifies:
-        - RequestException caught and logged
-        - None returned on failure
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-        
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+
         with patch("requests.post", side_effect=requests.RequestException("Connection failed")):
-            result = transcribe_audio(str(synthetic_wav))
-            
-            assert result is None
-            assert any("error" in record.message.lower() for record in caplog.records)
+            result = transcribe_audio_seglst(str(synthetic_wav))
 
-    def test_model_not_found_discovers_and_retries_model(self, monkeypatch, synthetic_wav):
-        """
-        Test that model-not-found errors trigger /v1/models discovery and retry.
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "missing-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-        monkeypatch.setattr("transcribe._TRANSCRIBE_SELECTED_MODEL_ID", None)
+        assert result is None
+        assert any("error" in record.message.lower() for record in caplog.records)
 
-        bad_response = MagicMock()
-        bad_response.status_code = 404
-        bad_response.text = "Model not found: missing-model"
-        http_error = requests.HTTPError("404 Client Error: Model not found")
-        http_error.response = bad_response
-        bad_response.raise_for_status.side_effect = http_error
-
-        models_response = MagicMock()
-        models_response.json.return_value = {
-            "data": [{"id": "missing-model"}, {"id": "working-model"}]
-        }
-
-        good_response = MagicMock()
-        good_response.json.return_value = {
-            "text": "This is a valid fallback transcript with enough content to pass all verification checks."
-        }
-
-        with patch("requests.post", side_effect=[bad_response, good_response]) as mock_post, patch(
-            "requests.get", return_value=models_response
-        ) as mock_get:
-            result = transcribe_audio(str(synthetic_wav))
-
-        assert "valid fallback transcript" in result
-        mock_get.assert_called_once_with("http://localhost:8101/v1/models", timeout=30)
-        assert mock_post.call_args_list[0].kwargs["data"]["model"] == "missing-model"
-        assert mock_post.call_args_list[1].kwargs["data"]["model"] == "working-model"
-    
     def test_timeout_returns_none_and_logs(self, monkeypatch, synthetic_wav, caplog):
-        """
-        Test that timeout errors return None.
-        
-        Verifies:
-        - Timeout exception caught
-        - None returned
-        - Timeout logged
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
         monkeypatch.setenv("TRANSCRIBE_TIMEOUT_SECONDS", "5")
-        
-        with patch("requests.post", side_effect=requests.Timeout("Request timed out")):
-            result = transcribe_audio(str(synthetic_wav))
-            
-            assert result is None
-            assert any("timed out" in record.message.lower() for record in caplog.records)
-    
+
+        with patch("requests.post", side_effect=requests.Timeout("Request timed out")) as mock_post:
+            result = transcribe_audio_seglst(str(synthetic_wav))
+
+        assert result is None
+        assert any("timed out" in record.message.lower() for record in caplog.records)
+
     def test_missing_transcribe_base_url_raises_error(self, monkeypatch, synthetic_wav):
-        """
-        Test that missing TRANSCRIBE_BASE_URL raises TranscriptionError.
-        
-        Verifies:
-        - Configuration validation
-        """
         monkeypatch.delenv("TRANSCRIBE_BASE_URL", raising=False)
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-        
+
         with pytest.raises(TranscriptionError):
-            transcribe_audio(str(synthetic_wav))
-    
-    def test_invalid_response_json_returns_none(self, monkeypatch, synthetic_wav, caplog):
-        """
-        Test that invalid JSON response returns None.
-        
-        Verifies:
-        - JSON parse error handled
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-        
+            transcribe_audio_seglst(str(synthetic_wav))
+
+    def test_invalid_response_json_returns_none(self, monkeypatch, synthetic_wav):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
         mock_response = MagicMock()
         mock_response.json.side_effect = ValueError("Invalid JSON")
-        
+
         with patch("requests.post", return_value=mock_response):
-            result = transcribe_audio(str(synthetic_wav))
-            
-            assert result is None
-    
-    def test_empty_transcript_returns_none(self, monkeypatch, synthetic_wav, caplog):
-        """
-        Test that empty transcript text returns None.
-        
-        Verifies:
-        - Empty response detection
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-        
-        mock_response = MagicMock()
-        mock_response.json.return_value = {"text": ""}
-        
-        with patch("requests.post", return_value=mock_response):
-            result = transcribe_audio(str(synthetic_wav))
-            
-            assert result is None
+            assert transcribe_audio_seglst(str(synthetic_wav)) is None
 
-    def test_oversized_audio_is_split_before_transcription(self, monkeypatch, tmp_path):
-        """
-        Test that oversized audio is split before upload.
+    def test_legacy_text_response_is_rejected(self, monkeypatch, synthetic_wav):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
 
-        Verifies:
-        - ffprobe is used to read duration
-        - ffmpeg is used to create chunks
-        - returned chunk list contains generated files
-        """
-        monkeypatch.setenv("TRANSCRIBE_MAX_FILE_SIZE_MB", "1")
-        source = tmp_path / "large.mp3"
-        source.write_bytes(b"0" * 2 * 1024 * 1024)
+        with patch("requests.post", return_value=self._mock_response({"text": "old shape"})):
+            assert transcribe_audio_seglst(str(synthetic_wav)) is None
 
-        def fake_run(cmd, **kwargs):
-            if cmd[0] == "ffprobe":
-                response = MagicMock()
-                response.stdout = "120.0\n"
-                return response
+    def test_missing_audio_file_returns_none(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
 
-            output_pattern = Path(cmd[-1])
-            (output_pattern.parent / "large_part_000.mp3").write_bytes(b"chunk-1")
-            (output_pattern.parent / "large_part_001.mp3").write_bytes(b"chunk-2")
-            return MagicMock(returncode=0)
-
-        with patch("transcribe.subprocess.run", side_effect=fake_run):
-            chunks, temp_dir = split_audio_for_upload(source, max_size_mb=1)
-
-        try:
-            assert len(chunks) == 2
-            assert all(Path(chunk).exists() for chunk in chunks)
-        finally:
-            import shutil
-            shutil.rmtree(temp_dir, ignore_errors=True)
-
-    def test_transcribe_audio_joins_chunk_transcripts(self, monkeypatch, synthetic_wav):
-        """
-        Test that chunked transcription returns one joined transcript.
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-
-        with patch(
-            "transcribe.split_audio_for_upload",
-            return_value=(["/tmp/chunk1.mp3", "/tmp/chunk2.mp3"], "/tmp/chunks"),
-        ), patch(
-            "transcribe._post_transcription_request",
-            side_effect=["First transcript part", "Second transcript part"],
-        ), patch("transcribe.shutil.rmtree") as mock_cleanup:
-            result = transcribe_audio(str(synthetic_wav))
-
-        assert result == "First transcript part\n\nSecond transcript part"
-        mock_cleanup.assert_called_once_with("/tmp/chunks", ignore_errors=True)
+        with patch("requests.post") as mock_post:
+            assert transcribe_audio_seglst(str(tmp_path / "missing.mp3")) is None
+        mock_post.assert_not_called()
 
 
 class TestTranscribeFile:
-    """Test suite for high-level transcribe_file function."""
-    
-    def test_successful_transcription_and_verification(self, monkeypatch, synthetic_wav):
-        """
-        Test end-to-end transcription with verification.
-        
-        Verifies:
-        - Transcription called
-        - Verification applied
-        - Valid transcript returned
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-        
-        valid_transcript = "This is a sufficiently long and valid transcript from our meeting discussion without any problematic markers or issues"
-        
-        mock_response = MagicMock()
-        mock_response.json.return_value = {"text": valid_transcript}
-        
-        with patch("requests.post", return_value=mock_response):
+    """Test suite for high-level transcribe_file functions."""
+
+    LONG_SEGLST = [
+        seg("speaker_0", 0.0, 4.0, "This is a sufficiently long and valid transcript from our meeting."),
+        seg("speaker_1", 4.0, 9.0, "We discussed plans without any problematic markers or issues at all."),
+    ]
+
+    def _mock_response(self, payload):
+        response = MagicMock()
+        response.json.return_value = payload
+        return response
+
+    def test_successful_transcription_returns_segments_and_text(self, monkeypatch, synthetic_wav):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+
+        with patch("requests.post", return_value=self._mock_response(self.LONG_SEGLST)):
+            segments, text = transcribe_file_seglst(str(synthetic_wav))
+
+        assert len(segments) == 2
+        assert text.startswith("[00:00] speaker_0: This is a sufficiently long")
+        assert "\n[00:04] speaker_1:" in text
+
+    def test_transcribe_file_returns_text_only(self, monkeypatch, synthetic_wav):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+
+        with patch("requests.post", return_value=self._mock_response(self.LONG_SEGLST)):
             result = transcribe_file(str(synthetic_wav))
-            
-            assert result == valid_transcript
-    
+
+        assert isinstance(result, str)
+        assert "speaker_1" in result
+
     def test_failed_transcription_returns_none(self, monkeypatch, synthetic_wav):
-        """
-        Test that transcription failure returns None.
-        
-        Verifies:
-        - Service failure handled
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-        
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+
         with patch("requests.post", side_effect=requests.RequestException("Service unavailable")):
-            result = transcribe_file(str(synthetic_wav))
-            
-            assert result is None
-    
-    def test_invalid_transcript_returns_none(self, monkeypatch, synthetic_wav):
-        """
-        Test that invalid transcript is rejected.
-        
-        Verifies:
-        - Verification applied to result
-        """
-        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://localhost:8101")
-        monkeypatch.setenv("TRANSCRIBE_MODEL_ID", "test-model")
-        monkeypatch.setenv("TRANSCRIBE_LANGUAGE", "en")
-        
-        # Short invalid transcript
-        bad_transcript = "Short"
-        
-        mock_response = MagicMock()
-        mock_response.json.return_value = {"text": bad_transcript}
-        
-        with patch("requests.post", return_value=mock_response):
-            result = transcribe_file(str(synthetic_wav))
-            
-            assert result is None
+            assert transcribe_file_seglst(str(synthetic_wav)) is None
+            assert transcribe_file(str(synthetic_wav)) is None
+
+    def test_too_short_transcript_returns_none(self, monkeypatch, synthetic_wav):
+        monkeypatch.setenv("TRANSCRIBE_BASE_URL", "http://asus:8080")
+
+        with patch("requests.post", return_value=self._mock_response([seg("a", 0, 1, "Short")])):
+            assert transcribe_file_seglst(str(synthetic_wav)) is None

@@ -158,9 +158,11 @@ All summary modules honor this structure:
   "speakers": ["string"],
   "action_items": [{"assigned_to": "string", "action": "string"}],
   "discussion_topics": ["string"],
-  "resourcing": ["string"]
+  "resourcing": ["string"],
+  "speaker_map": {"speaker_0": "Name or null"}
 }
 ```
+`speaker_map` is inferred by the summarizer from the dialogue, validated against the labels actually present in the transcript, and used to replace `speaker_N` labels in the summary text. Transcripts longer than `SUMMARIZER_MAX_INPUT_CHARS` (default 80000) are summarized in parts and merged.
 
 ## Notes
 - Secrets must only be stored in `.env`

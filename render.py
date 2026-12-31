@@ -46,6 +46,47 @@ def render_summary_to_html(summary_dict):
                 .replace('"', "&quot;")
                 .replace("'", "&#39;"))
     
+    title_keys = ("topic", "title", "name", "subject", "heading")
+    detail_keys = ("details", "detail", "description", "summary", "notes", "discussion")
+
+    def first_value(entry, keys):
+        for key in keys:
+            value = entry.get(key)
+            if value:
+                return key, value
+        return None, None
+
+    def plain(value):
+        """Flatten a value to text without showing dict/list syntax."""
+        if isinstance(value, dict):
+            return "; ".join(plain(v) for v in value.values() if v)
+        if isinstance(value, (list, tuple)):
+            return "; ".join(plain(v) for v in value if v)
+        return str(value)
+
+    def format_entry(item):
+        """
+        Render a list entry as HTML.
+
+        Plain strings are escaped as-is. Objects such as
+        {"topic": ..., "details": ...} render the title in bold followed by the
+        details, without the key names.
+        """
+        if not isinstance(item, dict):
+            return escape_html(plain(item))
+
+        title_key, title = first_value(item, title_keys)
+        detail_key, details = first_value(item, detail_keys)
+        if title is None:
+            return escape_html(plain(item))
+
+        rest = [v for k, v in item.items() if k not in (title_key, detail_key) and v]
+        body = "; ".join(plain(v) for v in ([details] if details else []) + rest)
+        html = f"<strong>{escape_html(plain(title))}</strong>"
+        if body:
+            html += f"<br>{escape_html(body)}"
+        return html
+
     # Build HTML
     html_parts = [
         "<!DOCTYPE html>",
@@ -75,7 +116,7 @@ def render_summary_to_html(summary_dict):
         html_parts.append("<h3>Speakers</h3>")
         html_parts.append("<ul>")
         for speaker in speakers:
-            html_parts.append(f"<li>{escape_html(speaker)}</li>")
+            html_parts.append(f"<li>{format_entry(speaker)}</li>")
         html_parts.append("</ul>")
     
     # Action Items
@@ -83,8 +124,11 @@ def render_summary_to_html(summary_dict):
         html_parts.append("<h3>Action Items</h3>")
         html_parts.append("<ul>")
         for item in action_items:
-            assigned_to = escape_html(item.get("assigned_to", "Unassigned"))
-            action = escape_html(item.get("action", ""))
+            if not isinstance(item, dict):
+                html_parts.append(f"<li>{escape_html(plain(item))}</li>")
+                continue
+            assigned_to = escape_html(plain(item.get("assigned_to", "Unassigned")))
+            action = escape_html(plain(item.get("action", "")))
             html_parts.append(f"<li><strong>{assigned_to}</strong>: {action}</li>")
         html_parts.append("</ul>")
     
@@ -93,7 +137,7 @@ def render_summary_to_html(summary_dict):
         html_parts.append("<h3>Discussion Topics</h3>")
         html_parts.append("<ul>")
         for topic in discussion_topics:
-            html_parts.append(f"<li>{escape_html(topic)}</li>")
+            html_parts.append(f"<li>{format_entry(topic)}</li>")
         html_parts.append("</ul>")
     
     # Resourcing
@@ -101,7 +145,7 @@ def render_summary_to_html(summary_dict):
         html_parts.append("<h3>Resourcing</h3>")
         html_parts.append("<ul>")
         for item in resourcing:
-            html_parts.append(f"<li>{escape_html(item)}</li>")
+            html_parts.append(f"<li>{format_entry(item)}</li>")
         html_parts.append("</ul>")
     
     # Close HTML

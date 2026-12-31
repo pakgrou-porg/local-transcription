@@ -58,7 +58,7 @@ def configure_pipeline_success_mocks(
         patch("pipeline.supabase_db.insert_record", new=AsyncMock(return_value=77)),
         patch("pipeline.drive.download_file_from_archive", return_value=str(temp_file)),
         patch("pipeline.preprocess.preprocess_audio", return_value=str(wav_file)),
-        patch("pipeline.transcribe.transcribe_file", return_value="Transcript content long enough for validation"),
+        patch("pipeline.transcribe.transcribe_file_seglst", return_value=([], "Transcript content long enough for validation")),
         patch("pipeline.supabase_db.update_transcript", new=AsyncMock(return_value=True)),
         patch("pipeline.os.path.exists", return_value=False),
         patch(
@@ -475,7 +475,7 @@ class TestBatchPipeline:
         ), patch(
             "pipeline.preprocess.preprocess_audio", return_value="/tmp/archive_case/no-transcript_16k.mp3"
         ), patch(
-            "pipeline.transcribe.transcribe_file", return_value="Recovered transcript text long enough to pass validation"
+            "pipeline.transcribe.transcribe_file_seglst", return_value=([], "Recovered transcript text long enough to pass validation")
         ), patch(
             "pipeline.supabase_db.update_transcript", new=AsyncMock(return_value=True)
         ), patch(
