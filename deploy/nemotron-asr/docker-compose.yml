@@ -1,0 +1,51 @@
+# DRAFT: revised Portainer/compose stack for the GX10 multitalker ASR server.
+# Not deployed. See README.md in this directory for what changed and how to
+# roll it out alongside (or instead of) the current stack.
+services:
+  nemotron-multitalker-asr:
+    build:
+      context: .
+      args:
+        NEMO_REF: ${NEMO_REF:-000d4a357e7200bee4c514c45a39f7159458bf60}
+    image: local/nemotron-asr:latest
+    container_name: nemotron-multitalker-asr
+    restart: unless-stopped
+    runtime: nvidia
+    ipc: host
+    shm_size: 32gb
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    ports:
+      - "${API_PORT:-8080}:8080"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - HF_TOKEN=${HF_TOKEN}
+      - HF_HOME=/data/cache/huggingface
+      - NEMO_CACHE_DIR=/data/cache/nemo
+      - ASR_MODEL=${ASR_MODEL:-nvidia/multitalker-parakeet-streaming-0.6b-v1}
+      - DIAR_MODEL=${DIAR_MODEL:-nvidia/Nemotron-3-Diarization}
+      - MAX_SPEAKERS=${MAX_SPEAKERS:-8}
+      # [70,13] = 1.12 s lookahead, the most accurate setting the model supports.
+      - ATT_CONTEXT_SIZE=${ATT_CONTEXT_SIZE:-[70,13]}
+      - MASKED_ASR=${MASKED_ASR:-false}
+      - FIFO_LEN=${FIFO_LEN:-264}
+      - SPKCACHE_UPDATE_PERIOD=${SPKCACHE_UPDATE_PERIOD:-222}
+      # Extra diarization lookahead (diarizer frames). 0 = original behaviour.
+      # Recordings are not latency-bound, so try a few values on a known
+      # multi-speaker meeting and compare speaker assignments.
+      - DIAR_RIGHT_CONTEXT=${DIAR_RIGHT_CONTEXT:-0}
+      - ASR_JOB_TIMEOUT_SECONDS=${ASR_JOB_TIMEOUT_SECONDS:-7200}
+      - ENABLE_INBOX_WATCHER=${ENABLE_INBOX_WATCHER:-true}
+      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:128
+    volumes:
+      - /opt/nemotron-asr/cache:/data/cache
+      - /opt/nemotron-asr/inbox:/data/inbox
+      - /opt/nemotron-asr/outbox:/data/outbox
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
